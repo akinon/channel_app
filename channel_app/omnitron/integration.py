@@ -55,6 +55,8 @@ from channel_app.omnitron.commands.products import (
     GetProductCategoryNodes, GetProductObjects, GetProductsFromBatchrequest,
     GetProductPricesWithOutCommit, GetProductStocksWithOutCommit,
     GetMappedProductsWithOutCommit,
+    GetInsertedProductsReadOnly, GetProductPricesReadOnly,
+    GetProductStocksReadOnly,
     GetProductCategoryNodesWithIntegrationAction)
 from channel_app.omnitron.commands.setup import (
     CreateOrUpdateCategoryTreeAndNodes, CreateOrUpdateCategoryAttributes,
@@ -85,6 +87,9 @@ class OmnitronIntegration(BaseIntegration):
         "get_product_prices_without_commit": GetProductPricesWithOutCommit,
         "get_product_stocks": GetProductStocks,
         "get_product_stocks_without_commit": GetProductStocksWithOutCommit,
+        "get_inserted_products_read_only": GetInsertedProductsReadOnly,
+        "get_product_prices_read_only": GetProductPricesReadOnly,
+        "get_product_stocks_read_only": GetProductStocksReadOnly,
         "get_product_categories": GetProductCategoryNodes,
         "get_product_categories_with_integration_action": GetProductCategoryNodesWithIntegrationAction,
         "get_batch_requests": GetBatchRequests,

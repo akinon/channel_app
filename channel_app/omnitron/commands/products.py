@@ -15,6 +15,7 @@ from channel_app.core.commands import OmnitronCommandInterface
 from channel_app.core.data import ProductBatchRequestResponseDto
 from channel_app.core.utilities import split_list
 from channel_app.omnitron.commands.batch_requests import ProcessBatchRequests
+from channel_app.omnitron.exceptions import OmnitronReadError
 from channel_app.omnitron.constants import ContentType, FailedReasonType, \
     BatchRequestStatus, ResponseStatus
 
@@ -43,6 +44,10 @@ class GetInsertedProducts(OmnitronCommandInterface):
 
     def get_products(self, limit: int) -> List[Product]:
         params = {"product_type": 0, "limit": limit}
+        initialized_params = getattr(self, "param_{}".format("params"), None)
+        if initialized_params:
+            params.update(initialized_params)
+
         language = getattr(self, "param_language", None)
         if language:
             products = self.endpoint(
@@ -136,13 +141,21 @@ class GetProductCategoryNodesWithIntegrationAction(GetProductCategoryNodes):
         if not products:
             return []
 
+        eligible_products = [
+            product for product in products
+            if not getattr(product, "failed_reason_type", None)
+            and getattr(product, "category_nodes", None)
+        ]
+
         category_node_ias_map = {}
-        for chunk in split_list(products, 20):
+        for chunk in split_list(eligible_products, 20):
             endpoint = ChannelIntegrationActionEndpoint(
                 channel_id=self.integration.channel_id)
             products_category_node_ids = [
                 str(product.category_nodes[0].get('pk')) for product
                 in chunk if product.category_nodes[0].get('pk')]
+            if not products_category_node_ids:
+                continue
             category_node_ias = endpoint.list(
                 params={"object_id__in": ",".join(products_category_node_ids),
                         "content_type_name": ContentType.category_node.value,
@@ -157,7 +170,7 @@ class GetProductCategoryNodesWithIntegrationAction(GetProductCategoryNodes):
                                                 category_node_ias}
             category_node_ias_map.update(category_node_integrations_by_id)
 
-        for product in products:
+        for product in eligible_products:
             product.category_nodes[0][
                 'integration_action'] = category_node_ias_map.get(
                 product.category_nodes[0].get('pk'))
@@ -378,7 +391,10 @@ class GetProductPrices(OmnitronCommandInterface):
 
     def get_data(self) -> List[Product]:
         products = self.objects
-
+        if products and not getattr(
+            self.integration.catalog, "price_list", None
+        ):
+            raise ValueError("PriceListNotConfigured")
         self.get_product_price(products)
         return products
 
@@ -455,6 +471,13 @@ class GetProductStocks(OmnitronCommandInterface):
 
     def get_data(self) -> List[Product]:
         products = self.objects
+        # Without catalog.stock_list, the underlying endpoint silently drops
+        # the None-valued filter and returns stocks from unrelated catalogs
+        # (data leak). Fail fast with a short reason code so logs aggregate.
+        if products and not getattr(
+            self.integration.catalog, "stock_list", None
+        ):
+            raise ValueError("StockListNotConfigured")
         self.get_product_stock(products)
 
         # Filter out zero stock products if flag is enabled
@@ -555,6 +578,52 @@ class GetProductStocks(OmnitronCommandInterface):
 class GetProductStocksWithOutCommit(GetProductStocks):
     def create_integration_actions(self, data, object_list):
         pass
+
+
+class ReadOnlyCommandMixin:
+    """Makes an Omnitron command strictly read-only.
+
+    Used by report and dashboard screens: the command must not commit
+    objects to a batch request (which locks them for the sync flows), must not
+    create IntegrationActions or error reports, and must not hide a failed
+    read behind an empty result.
+    """
+
+    def create_batch_objects(self, data: list, content_type: str) -> list:
+        # Report inputs are marketplace rows without Omnitron fields such as
+        # modified_date; nothing is committed anyway.
+        return []
+
+    def update_batch_request(self, objects_data: list):
+        return None
+
+    def create_integration_actions(self, data, object_list):
+        return None
+
+    def row_send_error_report(self):
+        return None
+
+    def send_error_report(self, raw_request, raw_response):
+        return None
+
+    def run(self):
+        result = super().run()
+        error = getattr(self, "last_error_response", None)
+        if error:
+            raise OmnitronReadError(f"{type(self).__name__}: {error}")
+        return result
+
+
+class GetInsertedProductsReadOnly(ReadOnlyCommandMixin, GetInsertedProducts):
+    pass
+
+
+class GetProductPricesReadOnly(ReadOnlyCommandMixin, GetProductPrices):
+    pass
+
+
+class GetProductStocksReadOnly(ReadOnlyCommandMixin, GetProductStocks):
+    pass
 
 
 class GetUpdatedProducts(GetInsertedProducts):

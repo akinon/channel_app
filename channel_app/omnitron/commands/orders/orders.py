@@ -299,8 +299,16 @@ class CreateOrders(OmnitronCommandInterface):
             price_list = self.integration.catalog.price_list
             stock_list = self.integration.catalog.stock_list
             if item.product not in product_dict:
-                raise AppException(
-                    "Product not found: remote_id={}".format(item.product))
+                # remote_id alone is not actionable: when the product mapping is
+                # removed (e.g. the item was taken out of the catalog) the operator
+                # needs the SKU/barcode to re-add and re-map it. Surface it in the
+                # error when the adapter carried it on extra_field.
+                sku = (item.extra_field or {}).get("barcode") or \
+                    (item.extra_field or {}).get("sku")
+                message = "Product not found: remote_id={}".format(item.product)
+                if sku:
+                    message += " sku={}".format(sku)
+                raise AppException(message)
             order_item_data = {
                 "product": product_dict[item.product],
                 "status": item.status or "400",
@@ -334,10 +342,15 @@ class CreateOrders(OmnitronCommandInterface):
         endpoint = ChannelIntegrationActionEndpoint(
             channel_id=self.integration.channel_id)
         product_integration_actions = []
-        for chunk in split_list(product_remote_ids, self.CHUNK_SIZE):
+        # remote_id__in degerleri virgulle birlestirir; sku/remote_id icinde
+        # virgul olan urunlerde (or. beden virgulle eklenir: "...639633,5") bu
+        # liste ayiricisiyla cakisir ve urun bulunamaz -> "Product not found".
+        # Her remote_id icin remote_id__exact ile ayri sorgu at (virgul-guvenli;
+        # siparis kalem sayisi az oldugundan ek maliyet dusuktur).
+        for remote_id in product_remote_ids:
             params = {"channel": self.integration.channel_id,
                       "content_type_name": ContentType.product.value,
-                      "remote_id__in": ",".join(chunk),
+                      "remote_id__exact": remote_id,
                       "sort": "id"}
             ia = endpoint.list(params=params)
             for item in endpoint.iterator:

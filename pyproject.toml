@@ -1,6 +1,6 @@
 [project]
 name = "channel_app"
-version = "0.0.161"
+version = "0.0.163"
 description = "Channel app for Sales Channels"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,12 +15,21 @@ dependencies = [
     "python-dotenv",
 ]
 
+[project.optional-dependencies]
+snapshot = [
+    "pyarrow>=17.0.0",
+    "duckdb>=1.1.3",
+]
+
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
+# Ship only the library: the repo's tests/ and docs/ are packages too and
+# would be installed as top-level `tests` and `docs` in site-packages.
+include = ["channel_app", "channel_app.*"]
 
 [tool.uv]
 dev-dependencies = [

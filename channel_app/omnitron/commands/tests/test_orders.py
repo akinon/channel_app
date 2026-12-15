@@ -33,8 +33,12 @@ from channel_app.omnitron.commands.orders.orders import (
 )
 from channel_app.omnitron.constants import (
     BatchRequestStatus,
-    CancellationType, 
+    CancellationType,
     CustomerIdentifierField
+)
+from channel_app.omnitron.exceptions import (
+    CityException,
+    CountryException,
 )
 
 
@@ -473,6 +477,43 @@ class TestGetOrCreateAddress(BaseTestCaseMixin):
             self.instance.objects["address"].last_name
         )
 
+    @patch.object(GetOrCreateAddress, 'get_location_objects')
+    def test_run_captures_mapping_exception_on_city_missing(
+        self, mock_get_location_objects
+    ):
+        # Adres komutu il eşleşmesini bulamayınca run() exception'ı yutup boş
+        # liste döner; ancak hangi alan/değerin eşleşmediği komut üzerinde
+        # `mapping_exception` olarak saklanmalı ki çağıran net sebep kurabilsin.
+        exc = CityException(params={
+            "type": "city",
+            "remote_code": "5_ISTANBUL",
+            "name": "ISTANBUL",
+        })
+        mock_get_location_objects.side_effect = exc
+
+        result = self.instance.run()
+
+        self.assertEqual(result, [])
+        self.assertIs(self.instance.mapping_exception, exc)
+
+    @patch.object(GetOrCreateAddress, 'get_location_objects')
+    def test_run_captures_mapping_exception_on_country_missing(
+        self, mock_get_location_objects
+    ):
+        # CountryException, run() içinde ayrı bir except bloğuyla değil generic
+        # AppException dalıyla yakalanır; yine de mapping_exception dolmalı.
+        exc = CountryException(params={
+            "type": "country",
+            "remote_code": "1_TR",
+            "name": "TR",
+        })
+        mock_get_location_objects.side_effect = exc
+
+        result = self.instance.run()
+
+        self.assertEqual(result, [])
+        self.assertIs(self.instance.mapping_exception, exc)
+
 
 class TestGetCargoCompany(BaseTestCaseMixin):
     """
@@ -728,3 +769,55 @@ class TestCreateCancellationRequest(BaseTestCaseMixin):
         with patch.object(self.endpoint, '__new__', return_value=response):
             data = self.instance.get_data()
             self.assertIsInstance(data, CancellationRequest)
+
+
+class TestCreateOrdersPrepareItems(BaseTestCaseMixin):
+    """
+    prepare_order_items: when a product mapping is missing the raised
+    AppException must include the SKU/barcode (from OrderItemDto.extra_field)
+    so an operator can re-add and re-map the item.
+
+    run: python -m unittest channel_app.omnitron.commands.tests.test_orders.TestCreateOrdersPrepareItems
+    """
+
+    def _item(self, extra_field):
+        from decimal import Decimal
+        from channel_app.core.data import OrderItemDto
+        return OrderItemDto(
+            remote_id="L1", product="6647631", price_currency="try",
+            price=Decimal("10"), tax_rate=Decimal("0"), extra_field=extra_field,
+        )
+
+    def test_product_not_found_includes_sku_from_extra_field(self):
+        from channel_app.omnitron.commands.orders.orders import CreateOrders
+        from channel_app.omnitron.exceptions import AppException
+        cmd = CreateOrders(integration=MagicMock())
+        item = self._item({"barcode": "SKU-123"})
+        with patch.object(cmd, "get_products", return_value={}):
+            with self.assertRaises(AppException) as ctx:
+                cmd.prepare_order_items([item])
+        message = str(ctx.exception)
+        self.assertIn("remote_id=6647631", message)
+        self.assertIn("sku=SKU-123", message)
+
+    def test_product_not_found_falls_back_to_sku_key(self):
+        from channel_app.omnitron.commands.orders.orders import CreateOrders
+        from channel_app.omnitron.exceptions import AppException
+        cmd = CreateOrders(integration=MagicMock())
+        item = self._item({"sku": "SKU-999"})  # barcode yoksa sku anahtari
+        with patch.object(cmd, "get_products", return_value={}):
+            with self.assertRaises(AppException) as ctx:
+                cmd.prepare_order_items([item])
+        self.assertIn("sku=SKU-999", str(ctx.exception))
+
+    def test_product_not_found_without_sku_keeps_remote_id_only(self):
+        from channel_app.omnitron.commands.orders.orders import CreateOrders
+        from channel_app.omnitron.exceptions import AppException
+        cmd = CreateOrders(integration=MagicMock())
+        item = self._item({})  # extra_field'da sku/barcode yok
+        with patch.object(cmd, "get_products", return_value={}):
+            with self.assertRaises(AppException) as ctx:
+                cmd.prepare_order_items([item])
+        message = str(ctx.exception)
+        self.assertIn("remote_id=6647631", message)
+        self.assertNotIn("sku=", message)

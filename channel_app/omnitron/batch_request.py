@@ -13,6 +13,12 @@ class ClientBatchRequest(object):
         self.channel_id = channel_id
         self.endpoint = ChannelBatchRequestEndpoint()
 
+    @staticmethod
+    def _propagate_log_file(src: BatchRequest, dest: BatchRequest) -> None:
+        log_file = getattr(src, "log_file", None)
+        if log_file:
+            dest.log_file = log_file
+
     def create(self) -> BatchRequest:
         batch_request = BatchRequest(channel=self.channel_id)
         return self.endpoint(channel_id=self.channel_id).create(item=batch_request)
@@ -28,6 +34,7 @@ class ClientBatchRequest(object):
         br.objects = batch_request.objects
         br.status = BatchRequestStatus.commit.value
         br.content_type = batch_request.content_type
+        self._propagate_log_file(batch_request, br)
         batch_request.status = br.status
         return self.endpoint(channel_id=self.channel_id).update(id=batch_request.pk, item=br)
 
@@ -41,6 +48,7 @@ class ClientBatchRequest(object):
         br = BatchRequest(channel=self.channel_id)
         br.remote_batch_id = batch_request.remote_batch_id
         br.status = BatchRequestStatus.sent_to_remote.value
+        self._propagate_log_file(batch_request, br)
         batch_request.status = br.status
         return self.endpoint(channel_id=self.channel_id).update(
             id=batch_request.pk, item=br)
@@ -54,6 +62,7 @@ class ClientBatchRequest(object):
         """
         br = BatchRequest(channel=self.channel_id)
         br.status = BatchRequestStatus.ongoing.value
+        self._propagate_log_file(batch_request, br)
         batch_request.status = br.status
         return self.endpoint(channel_id=self.channel_id).update(
             id=batch_request.pk, item=br)
@@ -67,6 +76,7 @@ class ClientBatchRequest(object):
         br = BatchRequest(channel=self.channel_id)
         br.objects = batch_request.objects
         br.status = BatchRequestStatus.fail.value
+        self._propagate_log_file(batch_request, br)
         batch_request.status = br.status
         return self.endpoint(channel_id=self.channel_id).update(
             id=batch_request.pk, item=br)
@@ -81,6 +91,7 @@ class ClientBatchRequest(object):
         br = BatchRequest(channel=self.channel_id)
         br.objects = batch_request.objects
         br.status = BatchRequestStatus.done.value
+        self._propagate_log_file(batch_request, br)
         batch_request.status = br.status
         return self.endpoint(channel_id=self.channel_id).update(
             id=batch_request.pk, item=br)
