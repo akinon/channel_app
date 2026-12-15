@@ -1,5 +1,46 @@
 # Release Notes
 
+## 0.0.163 (upgrading from 0.0.161)
+
+Versions 0.0.162 - 0.0.163 are covered here.
+
+### Added
+- **Log Feature.** `channel_app.logs.LogService` records each run of the
+  product, price, stock, order and setup services as a flow with its steps:
+  what was sent to the marketplace and which rows it rejected. Flows are stored
+  in PostgreSQL; payloads go to S3 or local storage.
+- Read-only report and dashboard queries (`channel_app.reports`). They no
+  longer open batch requests, so they do not lock products, prices or stocks
+  that are waiting to be sent.
+- Stateless alarm rules (`channel_app.alarms`) for stalled flows, failed flows
+  and rejected rows.
+- After an error report, an operational event is sent to Omnitron
+  (`POST /api/v1/channel/{channel_id}/operational_events/`).
+
+### Changed
+- Setup flows (category tree, category attributes, attributes, bulk
+  attributes) open every error report a channel command returns. They no
+  longer fail with `'list' object has no attribute 'is_ok'`.
+- The library's mock product, price and stock commands work in sync and async
+  mode. The price and stock mocks need product objects
+  (`add_product_objects=True`).
+- The package version and metadata come from `pyproject.toml`; package
+  discovery is limited to `channel_app`.
+
+### Upgrade steps
+1. Set `channel_app==0.0.163` and `omnisdk==0.0.104` in your channel project.
+2. Give the app a PostgreSQL database for the logs: `DB_HOST`, `DB_PORT`,
+   `DB_USER`, `DB_PASSWORD`, `DB_NAME`.
+3. Apply the log migrations on every release: `python -m channel_app.migrate`
+   (safe to re-run).
+4. Choose where log payloads are stored: S3 (`S3_BUCKET_NAME`,
+   `S3_REGION_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`) or local disk
+   (`USE_LOCAL_STORAGE=true`, `LOCAL_STORAGE_PATH`). `LOG_RETENTION_DAYS` is
+   optional.
+5. Make sure your Omnitron serves the channel operational events endpoint.
+   Otherwise every error report is followed by an extra request that returns
+   404.
+
 ## 0.0.161 (upgrading from 0.0.159)
 
 Versions 0.0.160 - 0.0.161 are covered here.
