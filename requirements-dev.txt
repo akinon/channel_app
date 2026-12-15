@@ -1,4 +1,4 @@
-pytest==7.4.3
+pytest==9.0.3
 coverage==7.3.2
 # Test discovery imports every package; failed_integration needs fastapi and
 # the snapshots subpackage needs the [snapshot] extras (pyarrow, duckdb).
