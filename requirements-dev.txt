@@ -1,2 +1,7 @@
 pytest==7.4.3
 coverage==7.3.2
+# Test discovery imports every package; failed_integration needs fastapi and
+# the snapshots subpackage needs the [snapshot] extras (pyarrow, duckdb).
+fastapi==0.115.12
+pyarrow>=17.0.0
+duckdb>=1.1.3

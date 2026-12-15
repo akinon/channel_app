@@ -8,23 +8,38 @@ from omnisdk.omnitron.endpoints import (
     ChannelOrderItemEndpoint,
     ChannelCancellationRequestEndpoint,
     ChannelBatchRequestEndpoint)
-from omnisdk.omnitron.models import CancellationRequest
+from omnisdk.omnitron.models import (
+    CancellationRequest,
+    Customer
+)
 
-from channel_app.core.data import CancellationRequestDto, CustomerDto, OrderBatchRequestResponseDto
+from channel_app.core.data import (
+    AddressDto,
+    CancellationRequestDto,
+    CustomerDto,
+    OrderBatchRequestResponseDto,
+)
 from channel_app.core.tests import BaseTestCaseMixin
+from channel_app.omnitron.commands.orders.addresses import GetOrCreateAddress
 from channel_app.omnitron.commands.orders.cargo_companies import GetCargoCompany
 from channel_app.omnitron.commands.orders.customers import GetOrCreateCustomer
+from channel_app.omnitron.commands.batch_requests import ProcessBatchRequests
 from channel_app.omnitron.commands.orders.orders import (
     CreateCancellationRequest,
     GetCancellationRequestUpdates, 
     GetOrderItems, 
     GetOrderItemsWithOrder, 
     ProcessOrderBatchRequests,
-    ChannelIntegrationActionEndpoint)
+)
 from channel_app.omnitron.constants import (
     BatchRequestStatus,
-    CancellationType, 
-    CustomerIdentifierField)
+    CancellationType,
+    CustomerIdentifierField
+)
+from channel_app.omnitron.exceptions import (
+    CityException,
+    CountryException,
+)
 
 
 class TestProcessOrderBatchRequests(BaseTestCaseMixin):
@@ -165,7 +180,89 @@ class TestProcessOrderBatchRequests(BaseTestCaseMixin):
         data = self.instance.group_model_items_by_content_type(items_by_content)
         self.assertEqual(len(data), 1)
         self.assertEqual(len(data.get('order')), 2)
-        
+
+    @patch.object(ProcessBatchRequests, 'get_integration_actions_to_processing')
+    def test_get_integration_actions_to_processing(self, mock_get_actions):
+        self.integration_actions[0].version_date = '2026-10-14T11:54:13.260Z'
+        self.integration_actions[1].version_date = '2026-10-14T11:54:20.000Z'
+        mock_get_actions.return_value = self.integration_actions
+
+        result = self.instance.get_integration_actions_to_processing()
+
+        self.assertEqual(result, self.integration_actions)
+        self.assertEqual(self.instance.fetched_version_dates, {
+            1: '2026-10-14T11:54:13.260Z',
+            2: '2026-10-14T11:54:20.000Z',
+        })
+
+    def test_create_batch_objects_uses_fetched_version_date(self):
+        # Order 1 is modified during the run (e.g. invoice written),
+        # order 2 is not.
+        self.instance.fetched_version_dates = {
+            1: '2026-10-14T11:54:13.260Z',
+            2: '2026-10-14T11:54:20.000Z',
+        }
+        re_read_orders = [
+            MagicMock(pk=1, modified_date='2026-10-14T11:55:26.788Z',
+                      failed_reason_type=None, remote_id='1'),
+            MagicMock(pk=2, modified_date='2026-10-14T11:54:20.000Z',
+                      failed_reason_type=None, remote_id='2'),
+        ]
+
+        objects = self.instance.create_batch_objects(
+            data=re_read_orders, content_type='order')
+
+        self.assertEqual(objects[0]['version_date'],
+                         '2026-10-14T11:54:13.260Z')
+        self.assertEqual(objects[1]['version_date'],
+                         '2026-10-14T11:54:20.000Z')
+        self.assertEqual(objects[0]['remote_id'], '1')
+
+    def test_create_batch_objects_without_fetched_version_date(self):
+        order = MagicMock(pk=3, modified_date='2026-10-14T11:55:26.788Z',
+                          failed_reason_type=None, remote_id='3')
+
+        objects = self.instance.create_batch_objects(
+            data=[order], content_type='order')
+
+        self.assertEqual(objects[0]['version_date'],
+                         '2026-10-14T11:55:26.788Z')
+
+    @patch.object(ProcessOrderBatchRequests, 'update_batch_request')
+    @patch.object(ProcessOrderBatchRequests, 'get_orders')
+    @patch.object(ProcessBatchRequests, 'get_integration_actions_to_processing')
+    def test_process_item_commits_fetched_version_date(
+        self,
+        mock_get_actions,
+        mock_get_orders,
+        mock_update_batch_request
+    ):
+        self.integration_actions[0].version_date = '2026-10-14T11:54:13.260Z'
+        self.integration_actions[1].version_date = '2026-10-14T11:54:20.000Z'
+        mock_get_actions.return_value = self.integration_actions
+        mock_get_orders.return_value = {
+            1: MagicMock(pk=1, modified_date='2026-10-14T11:55:26.788Z',
+                         failed_reason_type=None),
+            2: MagicMock(pk=2, modified_date='2026-10-14T11:54:20.000Z',
+                         failed_reason_type=None),
+        }
+        self.instance.failed_object_list = []
+        channel_response = [
+            MagicMock(number='1', status='success', remote_id='r1'),
+            MagicMock(number='2', status='success', remote_id='r2'),
+        ]
+
+        self.instance.process_item(channel_response)
+
+        objects_data = mock_update_batch_request.call_args.kwargs['objects_data']
+        version_dates = {o['pk']: o['version_date'] for o in objects_data}
+        self.assertEqual(version_dates, {
+            1: '2026-10-14T11:54:13.260Z',
+            2: '2026-10-14T11:54:20.000Z',
+        })
+        remote_ids = {o['pk']: o['remote_id'] for o in objects_data}
+        self.assertEqual(remote_ids, {1: 'r1', 2: 'r2'})
+
 
 class TestGetOrCreateCustomer(BaseTestCaseMixin):
     """
@@ -336,6 +433,86 @@ class TestGetOrCreateCustomer(BaseTestCaseMixin):
 
             for key, value in self.customer_endpoint_response_data.items():
                 self.assertEqual(getattr(customer, key), value)
+
+
+class TestGetOrCreateAddress(BaseTestCaseMixin):
+    """
+    Test case for GetOrCreateAddress
+
+    run: python -m unittest channel_app.omnitron.commands.tests.test_orders.TestGetOrCreateAddress
+    """
+
+    def setUp(self) -> None:
+        self.instance = GetOrCreateAddress(
+            integration=self.mock_integration,
+        )
+        self.instance.objects = {}
+        self.instance.objects["address"]: AddressDto = AddressDto(
+            email="john.doe@akinon.com",
+            phone_number="05556667788",
+            first_name="John",
+            last_name="Doe",
+            country="1",
+            city="80",
+            line="Hemen sahil kenarı"
+        )
+        self.instance.objects["customer"]: Customer = Customer(
+            pk="1",
+            first_name="Customer John",
+            last_name="Customer Doe",
+        )
+
+
+    @patch.object(GetOrCreateAddress, 'get_location_objects')
+    def test_get_data(self, mock_get_location_objects):
+        mock_get_location_objects.return_value = (1, 80, None, None)
+        data = self.instance.get_data()
+
+        self.assertEqual(
+            data["first_name"],
+            self.instance.objects["address"].first_name
+        )
+        self.assertEqual(
+            data["last_name"],
+            self.instance.objects["address"].last_name
+        )
+
+    @patch.object(GetOrCreateAddress, 'get_location_objects')
+    def test_run_captures_mapping_exception_on_city_missing(
+        self, mock_get_location_objects
+    ):
+        # Adres komutu il eşleşmesini bulamayınca run() exception'ı yutup boş
+        # liste döner; ancak hangi alan/değerin eşleşmediği komut üzerinde
+        # `mapping_exception` olarak saklanmalı ki çağıran net sebep kurabilsin.
+        exc = CityException(params={
+            "type": "city",
+            "remote_code": "5_ISTANBUL",
+            "name": "ISTANBUL",
+        })
+        mock_get_location_objects.side_effect = exc
+
+        result = self.instance.run()
+
+        self.assertEqual(result, [])
+        self.assertIs(self.instance.mapping_exception, exc)
+
+    @patch.object(GetOrCreateAddress, 'get_location_objects')
+    def test_run_captures_mapping_exception_on_country_missing(
+        self, mock_get_location_objects
+    ):
+        # CountryException, run() içinde ayrı bir except bloğuyla değil generic
+        # AppException dalıyla yakalanır; yine de mapping_exception dolmalı.
+        exc = CountryException(params={
+            "type": "country",
+            "remote_code": "1_TR",
+            "name": "TR",
+        })
+        mock_get_location_objects.side_effect = exc
+
+        result = self.instance.run()
+
+        self.assertEqual(result, [])
+        self.assertIs(self.instance.mapping_exception, exc)
 
 
 class TestGetCargoCompany(BaseTestCaseMixin):
@@ -592,3 +769,55 @@ class TestCreateCancellationRequest(BaseTestCaseMixin):
         with patch.object(self.endpoint, '__new__', return_value=response):
             data = self.instance.get_data()
             self.assertIsInstance(data, CancellationRequest)
+
+
+class TestCreateOrdersPrepareItems(BaseTestCaseMixin):
+    """
+    prepare_order_items: when a product mapping is missing the raised
+    AppException must include the SKU/barcode (from OrderItemDto.extra_field)
+    so an operator can re-add and re-map the item.
+
+    run: python -m unittest channel_app.omnitron.commands.tests.test_orders.TestCreateOrdersPrepareItems
+    """
+
+    def _item(self, extra_field):
+        from decimal import Decimal
+        from channel_app.core.data import OrderItemDto
+        return OrderItemDto(
+            remote_id="L1", product="6647631", price_currency="try",
+            price=Decimal("10"), tax_rate=Decimal("0"), extra_field=extra_field,
+        )
+
+    def test_product_not_found_includes_sku_from_extra_field(self):
+        from channel_app.omnitron.commands.orders.orders import CreateOrders
+        from channel_app.omnitron.exceptions import AppException
+        cmd = CreateOrders(integration=MagicMock())
+        item = self._item({"barcode": "SKU-123"})
+        with patch.object(cmd, "get_products", return_value={}):
+            with self.assertRaises(AppException) as ctx:
+                cmd.prepare_order_items([item])
+        message = str(ctx.exception)
+        self.assertIn("remote_id=6647631", message)
+        self.assertIn("sku=SKU-123", message)
+
+    def test_product_not_found_falls_back_to_sku_key(self):
+        from channel_app.omnitron.commands.orders.orders import CreateOrders
+        from channel_app.omnitron.exceptions import AppException
+        cmd = CreateOrders(integration=MagicMock())
+        item = self._item({"sku": "SKU-999"})  # barcode yoksa sku anahtari
+        with patch.object(cmd, "get_products", return_value={}):
+            with self.assertRaises(AppException) as ctx:
+                cmd.prepare_order_items([item])
+        self.assertIn("sku=SKU-999", str(ctx.exception))
+
+    def test_product_not_found_without_sku_keeps_remote_id_only(self):
+        from channel_app.omnitron.commands.orders.orders import CreateOrders
+        from channel_app.omnitron.exceptions import AppException
+        cmd = CreateOrders(integration=MagicMock())
+        item = self._item({})  # extra_field'da sku/barcode yok
+        with patch.object(cmd, "get_products", return_value={}):
+            with self.assertRaises(AppException) as ctx:
+                cmd.prepare_order_items([item])
+        message = str(ctx.exception)
+        self.assertIn("remote_id=6647631", message)
+        self.assertNotIn("sku=", message)

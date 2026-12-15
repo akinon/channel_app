@@ -1,4 +1,5 @@
 import asyncio
+import os
 import uuid
 from functools import lru_cache
 
@@ -182,18 +183,34 @@ class CreateOrUpdateCategoryAttributes(OmnitronCommandInterface):
     """
     Create Attribute related entries on the Omnitron using the
     attribute data created from a CategoryDto object.
+
+    MarketPlaceAttributeValue is always created globally (once per unique
+    attribute + value pair).
+
+    MarketPlaceAttributeValueConfig is created only when the channel
+    returns different value sets per category.  After values are created,
+    the existing global value set is compared with this category's values.
+    If they differ, ValueConfig records are written to bind the correct
+    subset to this category's attribute set.
+
+    MarketPlaceAttributeConfig (is_required, is_variant, is_custom) is
+    always created per category since these flags genuinely vary.
     """
     integration_action_endpoint = ChannelIntegrationActionEndpoint
 
     def get_data(self):
         return self.objects
 
-    def send(self, validated_data):
-        integration_action, channel_category = validated_data
-        if not channel_category:
-            self.update_category_node_version_date(integration_action)
-            return [integration_action]
-        attribute_set_name = self.get_attribute_set_name(channel_category)
+    def ensure_attribute_set(self, integration_action, attribute_set_name):
+        """MAS'ı ve kategori-node binding'ini (attribute_set_config) yazar.
+
+        Boyner bir kategoride hiç attribute istemese bile bu binding
+        oluşturulmalı; aksi halde o kategorideki ürünler Omnitron
+        get_mapped_products aşamasında attribute_set config'i bulamaz
+        (marketplace_attribute_set_config_100_1) ve push edilemez.
+        remote_id her leaf için base sync ile zaten yazıldığından burada
+        her zaman mevcuttur.
+        """
         attribute_set = self.integration.do_action(
             key="create_or_update_channel_attribute_set",
             objects={"name": attribute_set_name,
@@ -203,13 +220,24 @@ class CreateOrUpdateCategoryAttributes(OmnitronCommandInterface):
             objects={"attribute_set": attribute_set.id,
                      "object_id": integration_action.object_id,
                      "content_type": ContentType.category_node.value})
+        return attribute_set
 
+    def send(self, validated_data):
+        integration_action, channel_category = validated_data
+        if not channel_category:
+            self.update_category_node_version_date(integration_action)
+            return [integration_action]
+        attribute_set_name = self.get_attribute_set_name(channel_category)
+        attribute_set = self.ensure_attribute_set(
+            integration_action, attribute_set_name)
+
+        last_attribute = None
         for channel_attribute in channel_category.attributes:
             attribute = self.integration.do_action(
                 key="create_or_update_channel_attribute",
                 objects={"name": channel_attribute.name,
                          "remote_id": channel_attribute.remote_id})[0]
-            schema = self.integration.do_action(
+            self.integration.do_action(
                 key="get_or_create_channel_attribute_schema",
                 objects={"name": f"{attribute.name} Schema"}
             )
@@ -222,13 +250,81 @@ class CreateOrUpdateCategoryAttributes(OmnitronCommandInterface):
                          "is_custom": channel_attribute.allow_custom_value,
                          "is_variant": channel_attribute.variant,
                          })
+
+            all_existing = self.fetch_all_attribute_values(attribute)
+            existing_map = {v.value: v for v in all_existing}
+            had_existing = bool(all_existing)
+
             for channel_attribute_value in channel_attribute.values:
-                self.create_attribute_value_and_config(
-                    attribute=attribute, attribute_set=attribute_set,
-                    channel_attribute_value=channel_attribute_value)
+                remote_id = channel_attribute_value.remote_id
+                if remote_id not in existing_map \
+                        or existing_map[remote_id].label != channel_attribute_value.name:
+                    self.integration.do_action(
+                        key="create_or_update_channel_attribute_value",
+                        objects={
+                            "attribute": attribute.pk,
+                            "label": channel_attribute_value.name,
+                            "value": channel_attribute_value.remote_id,
+                            "remote_id": channel_attribute_value.remote_id})
+
+            if had_existing:
+                all_existing = self.fetch_all_attribute_values(attribute)
+                existing_map = {v.value: v for v in all_existing}
+
+            self.create_value_configs_if_needed(
+                existing_map, attribute_set, channel_attribute)
+
+            last_attribute = attribute
 
         self.update_category_node_version_date(integration_action)
-        return [attribute]
+        return [last_attribute] if last_attribute else []
+
+    def fetch_all_attribute_values(self, attribute):
+        """Fetch all MarketPlaceAttributeValue for an attribute, paginated."""
+        endpoint = ChannelAttributeValueEndpoint(
+            channel_id=self.integration.channel_id)
+        results = endpoint.list(params={
+            "attribute": attribute.pk,
+            "page": 1,
+            "limit": 50000,
+        })
+        if not results:
+            return []
+
+        for page in endpoint.iterator:
+            if not page:
+                break
+            results.extend(page)
+
+        return results
+
+    def create_value_configs_if_needed(self, existing_map, attribute_set,
+                                       channel_attribute):
+        """Create ValueConfig when this category's values differ from the
+        global set.
+
+        If the set of values the channel returned for this category is
+        different from all known values for the attribute, value
+        availability varies per category, so we write
+        MarketPlaceAttributeValueConfig records to bind the correct values
+        to this category's attribute set.
+        """
+        if not channel_attribute.values or not existing_map:
+            return
+
+        category_remote_ids = {v.remote_id for v in channel_attribute.values}
+        all_remote_ids = set(existing_map.keys())
+
+        if category_remote_ids == all_remote_ids:
+            return
+
+        for remote_id in category_remote_ids:
+            if remote_id in existing_map:
+                self.integration.do_action(
+                    key="get_or_create_channel_attribute_value_config",
+                    objects={
+                        "attribute_value": existing_map[remote_id].pk,
+                        "attribute_set": attribute_set.id})
 
     def update_category_node_version_date(self, integration_action):
         category_node_endpoint = ChannelCategoryNodeEndpoint(
@@ -236,13 +332,29 @@ class CreateOrUpdateCategoryAttributes(OmnitronCommandInterface):
         category_node = category_node_endpoint.update(
             id=integration_action.object_id,
             item=CategoryNode())
+        # content_type_id + object_id must be sent so the Omnitron serializer
+        # can build content_object; otherwise the update is rejected and
+        # version_date is never advanced, stalling the category rotation.
+        # The listed IntegrationAction exposes content_type as a nested object
+        # ({"id": .., "model": ..}), not a flat content_type_id, so read the id
+        # from there.
+        content_type = integration_action.content_type
+        content_type_id = content_type["id"] if isinstance(
+            content_type, dict) else getattr(content_type, "id", content_type)
         self.integration_action_endpoint(
             channel_id=self.integration.channel_id).update(
             id=integration_action.pk,
-            item=IntegrationAction(version_date=category_node.modified_date))
+            item=IntegrationAction(
+                channel_id=self.integration.channel_id,
+                content_type_id=content_type_id,
+                object_id=integration_action.object_id,
+                remote_id=integration_action.remote_id,
+                version_date=category_node.modified_date))
 
     def create_attribute_value_and_config(self, attribute, attribute_set,
                                           channel_attribute_value):
+        """Kept for backward compatibility with subclasses that override
+        this method.  The default send() no longer calls it."""
         attribute_value = self.integration.do_action(
             key="create_or_update_channel_attribute_value",
             objects={
@@ -270,14 +382,19 @@ class AsyncCreateOrUpdateCategoryAttributes(CreateOrUpdateCategoryAttributes):
 
     async def run_async(self):
         integration_action, channel_category = self.get_data()
+
+        if not channel_category:
+            self.update_category_node_version_date(integration_action)
+            return
+
         attribute_set_name = self.get_attribute_set_name(channel_category)
         attribute_set = self.integration.do_action(
             key="create_or_update_channel_attribute_set",
             objects={"name": attribute_set_name,
-                     "remote_id": integration_action.remote_id})
+                     "remote_id": integration_action.remote_id})[0]
         self.integration.do_action(
             key="get_or_create_channel_attribute_set_config",
-            objects={"attribute_set": attribute_set.remote_id,
+            objects={"attribute_set": attribute_set.id,
                      "object_id": integration_action.object_id,
                      "content_type": ContentType.category_node.value})
 
@@ -285,58 +402,254 @@ class AsyncCreateOrUpdateCategoryAttributes(CreateOrUpdateCategoryAttributes):
             attribute = self.integration.do_action(
                 key="create_or_update_channel_attribute",
                 objects={"name": channel_attribute.name,
-                         "remote_id": channel_attribute.remote_id})
+                         "remote_id": channel_attribute.remote_id})[0]
+            self.integration.do_action(
+                key="get_or_create_channel_attribute_schema",
+                objects={"name": f"{attribute.name} Schema"})
             self.integration.do_action(
                 key="create_or_update_channel_attribute_config",
                 objects={"attribute": attribute.pk,
-                         "attribute_set": attribute_set.remote_id,
+                         "attribute_set": attribute_set.id,
                          "attribute_remote_id": channel_attribute.remote_id,
                          "is_required": channel_attribute.required,
                          "is_custom": channel_attribute.allow_custom_value,
                          "is_variant": channel_attribute.variant,
                          })
 
-            await asyncio.gather(
-                *[self.get_or_create_attribute_value_and_config(attribute,
-                                                                attribute_set,
-                                                                channel_attribute_value)
-                  for
-                  channel_attribute_value in channel_attribute.values])
+            all_existing = self.fetch_all_attribute_values(attribute)
+            existing_map = {v.value: v for v in all_existing}
+            had_existing = bool(all_existing)
 
-        category_node_endpoint = ChannelCategoryNodeEndpoint(
-            channel_id=self.integration.channel_id)
-        category_node = category_node_endpoint.update(
-            id=integration_action.object_id,
-            item=CategoryNode())
-        self.integration_action_endpoint(
-            channel_id=self.integration.channel_id).update(
-            id=integration_action.pk,
-            item=IntegrationAction(version_date=category_node.modified_date))
+            tasks = []
+            for channel_attribute_value in channel_attribute.values:
+                remote_id = channel_attribute_value.remote_id
+                if remote_id not in existing_map \
+                        or existing_map[remote_id].label != channel_attribute_value.name:
+                    tasks.append(
+                        self.create_attribute_value_async(
+                            attribute, channel_attribute_value))
 
-    async def get_or_create_attribute_value_and_config(self, attribute,
-                                                       attribute_set,
-                                                       channel_attribute_value):
-        attribute_value = self.integration.do_action(
+            if tasks:
+                await asyncio.gather(*tasks)
+
+            if had_existing:
+                all_existing = self.fetch_all_attribute_values(attribute)
+                existing_map = {v.value: v for v in all_existing}
+
+            self.create_value_configs_if_needed(
+                existing_map, attribute_set, channel_attribute)
+
+        self.update_category_node_version_date(integration_action)
+
+    async def create_attribute_value_async(self, attribute,
+                                            channel_attribute_value):
+        self.integration.do_action(
             key="create_or_update_channel_attribute_value",
             objects={
                 "attribute": attribute.pk,
                 "label": channel_attribute_value.name,
                 "value": channel_attribute_value.remote_id,
                 "remote_id": channel_attribute_value.remote_id})
-        attribute_value_config = self.integration.do_action(
-            key="get_or_create_channel_attribute_value_config",
-            objects={
-                "attribute_value": attribute_value.pk,
-                "attribute_set": attribute_set.remote_id})
         await asyncio.sleep(0)
+
+
+# Bulk kategori/attribute isteklerinde POST başına gönderilen attribute ve
+# value adedi. Değer-yoğun kategoriler (ör. Renk/Beden yüzlerce custom value)
+# tek büyük payload olarak gönderilince Omnitron web worker'ı belleği aşıp
+# 500 (gunicorn SIGKILL) veriyordu. Bu yüzden düşük default + env ile
+# ayarlanabilir tutuluyor (kanal/ortam bazında küçültülüp büyütülebilsin).
+_BULK_MAX_ATTRIBUTES_PER_REQUEST = int(
+    os.environ.get("OMNITRON_BULK_MAX_ATTRIBUTES_PER_REQUEST", "20"))
+_BULK_MAX_VALUES_PER_ATTRIBUTE = int(
+    os.environ.get("OMNITRON_BULK_MAX_VALUES_PER_ATTRIBUTE", "50"))
+
+# Leaf category node listesi Omnitron'dan sayfalı çekilir. Tek sayfada çok
+# büyük bir limit (ör. 10000) istenirse Omnitron web dev GET response'unu
+# döndüremeyip bağlantıyı yarıda kesiyor (ChunkedEncodingError / "Response
+# ended prematurely"). iterator sayfalamayı zaten kendisi yaptığı için sayfa
+# boyutunu küçük tutuyoruz; env ile ortam bazında ayarlanabilir.
+_LEAF_CATEGORY_PAGE_SIZE = int(
+    os.environ.get("OMNITRON_LEAF_CATEGORY_PAGE_SIZE", "500"))
+
+
+def _build_values_payload(attr_values):
+    """Bir attribute'un value'larını Omnitron bulk payload formatına çevirir,
+    value başına TEK label bırakarak.
+
+    Omnitron MarketPlaceAttributeValue unique kısıtı (label, value, attribute)
+    üçlüsüdür; yani aynı value için farklı label'lı birden çok satır "yasaldır".
+    Marketplace veri kalitesi yüzünden aynı value iki farklı label yazımıyla
+    gelebiliyor (ör. "4-7 Yaş-US 1.5" vs "4-7 YAS-US 1.5", "Ozzy" vs "Cozzy").
+    Omnitron'un value işleme mantığı value'yu (attribute, value) ikilisiyle
+    eşlediği için bu çift-label kayıtları duplicate-key IntegrityError (HTTP 500)
+    üretir ve o kategorinin config yazımını bloke eder.
+
+    Bunu kaynağında önlemek için Omnitron'a value başına yalnızca tek label
+    gönderiyoruz: aynı value tekrar gelirse ilk görülen label korunur
+    (deterministik). Omnitron gerekirse label'ı kendi tarafında günceller.
+    """
+    seen = {}
+    for v in attr_values:
+        if v.remote_id not in seen:
+            seen[v.remote_id] = {
+                "label": v.name,
+                "value": v.remote_id,
+                "remote_id": v.remote_id,
+            }
+    return list(seen.values())
+
+
+class BulkCreateOrUpdateCategoryAttributes(CreateOrUpdateCategoryAttributes):
+    """Omnitron bulk endpoint kullanarak attribute'ları parçalar hâlinde işler."""
+
+    MAX_ATTRIBUTES_PER_REQUEST = _BULK_MAX_ATTRIBUTES_PER_REQUEST
+    MAX_VALUES_PER_ATTRIBUTE = _BULK_MAX_VALUES_PER_ATTRIBUTE
+
+    def send(self, validated_data):
+        from omnisdk.omnitron.endpoints import ChannelBulkCategoryAttributeEndpoint
+
+        integration_action, channel_category = validated_data
+        if not channel_category:
+            self.update_category_node_version_date(integration_action)
+            return [integration_action]
+
+        attribute_set_name = self.get_attribute_set_name(channel_category)
+
+        if not channel_category.attributes:
+            # Attribute'suz kategori: bulk endpoint yalnızca attribute payload'ı
+            # geldiğinde MAS/binding oluşturur. config_100_1'i önlemek için
+            # binding'i doğrudan yaz, version_date'i ilerlet.
+            self.ensure_attribute_set(integration_action, attribute_set_name)
+            self.update_category_node_version_date(integration_action)
+            return [integration_action]
+
+        all_attr_payloads = []
+        for attr in channel_category.attributes:
+            # Value başına tek label (çift-label duplicate-key 500'ünü önler)
+            values = _build_values_payload(attr.values)
+            # Value'ları chunk'la (tek attribute'un value'ları limiti aşarsa)
+            value_chunks = (
+                [values[i:i + self.MAX_VALUES_PER_ATTRIBUTE]
+                 for i in range(0, len(values), self.MAX_VALUES_PER_ATTRIBUTE)]
+                if values else [[]]
+            )
+            for v_chunk in value_chunks:
+                all_attr_payloads.append({
+                    "name": attr.name,
+                    "remote_id": attr.remote_id,
+                    "is_required": attr.required,
+                    "is_variant": attr.variant,
+                    "is_custom": attr.allow_custom_value,
+                    "values": v_chunk,
+                })
+
+        endpoint = ChannelBulkCategoryAttributeEndpoint(
+            channel_id=self.integration.channel_id)
+
+        result = None
+        for i in range(0, len(all_attr_payloads),
+                       self.MAX_ATTRIBUTES_PER_REQUEST):
+            chunk = all_attr_payloads[i:i + self.MAX_ATTRIBUTES_PER_REQUEST]
+            payload = {
+                "category_node_id": integration_action.object_id,
+                "remote_id": integration_action.remote_id,
+                "attribute_set_name": attribute_set_name,
+                "attributes": chunk,
+            }
+            result = endpoint.create(item=payload)
+
+        return [result]
+
+
+class BulkCreateOrUpdateAttributes(OmnitronCommandInterface):
+    """Bulk endpoint kullanarak channel-level attribute'ları parçalar hâlinde işler."""
+
+    MAX_ATTRIBUTES_PER_REQUEST = _BULK_MAX_ATTRIBUTES_PER_REQUEST
+    MAX_VALUES_PER_ATTRIBUTE = _BULK_MAX_VALUES_PER_ATTRIBUTE
+
+    def send(self, validated_data):
+        from omnisdk.omnitron.endpoints import ChannelBulkAttributeEndpoint
+
+        attributes = validated_data
+        endpoint = ChannelBulkAttributeEndpoint(
+            channel_id=self.integration.channel_id)
+
+        all_payloads = []
+        for attr in attributes:
+            # Value başına tek label (çift-label duplicate-key 500'ünü önler)
+            values = _build_values_payload(attr.values)
+            value_chunks = (
+                [values[i:i + self.MAX_VALUES_PER_ATTRIBUTE]
+                 for i in range(0, len(values), self.MAX_VALUES_PER_ATTRIBUTE)]
+                if values else [[]]
+            )
+            for chunk in value_chunks:
+                all_payloads.append({
+                    "name": attr.name,
+                    "remote_id": attr.remote_id,
+                    "values": chunk,
+                })
+
+        for i in range(0, len(all_payloads), self.MAX_ATTRIBUTES_PER_REQUEST):
+            chunk = all_payloads[i:i + self.MAX_ATTRIBUTES_PER_REQUEST]
+            endpoint.create(item={"attributes": chunk})
+
+        return attributes
+
+
+class GetLeafCategoryNodeIds(OmnitronCommandInterface):
+    """Kanalın kategori ağacındaki leaf (numchild=0) CategoryNode'ları çeker.
+
+    category_nodes endpoint'i kanala göre filtrelemez; path filtresi olmadan
+    Omnitron'daki tüm ağaçların yaprakları gelir.
+    """
+
+    def get_data(self):
+        return
+
+    def send(self, validated_data) -> list:
+        category_tree = self.integration.channel.category_tree
+        if not category_tree:
+            return []
+        root = ChannelCategoryTreeEndpoint(
+            channel_id=self.integration.channel_id).retrieve(
+            id=category_tree).category_root
+        endpoint = ChannelCategoryNodeEndpoint(
+            channel_id=self.integration.channel_id)
+        nodes = endpoint.list(params={
+            "numchild": 0,
+            "path__startswith": root["path"],
+            "limit": _LEAF_CATEGORY_PAGE_SIZE,
+        })
+        all_nodes = list(nodes) if nodes else []
+        for page in endpoint.iterator:
+            if not page:
+                break
+            all_nodes.extend(page)
+        return all_nodes
+
+
+def _list_all_pages(endpoint, params) -> list:
+    items = list(endpoint.list(params=params) or [])
+    for page in endpoint.iterator:
+        if not page:
+            break
+        items.extend(page)
+    return items
 
 
 class GetCategoryIds(OmnitronCommandInterface):
     """
-    Get Category ids from Omnitron sorted by least recently updated category first
+    Leaf category IntegrationActions to process in one attribute sync run.
+
+    Leaves without a MarketPlaceAttributeSetConfig come first, then the rest
+    by oldest version_date. Intermediate nodes are excluded here: they never
+    get attributes, so their version_date never moves and they used to fill
+    the whole window, starving new leaves forever.
     """
     endpoint = ChannelCategoryNodeEndpoint
     CHUNK_SIZE = 50
+    BATCH_SIZE = int(os.environ.get("CATEGORY_ATTRIBUTE_BATCH_SIZE", "200"))
 
     def get_data(self):
         return
@@ -344,16 +657,25 @@ class GetCategoryIds(OmnitronCommandInterface):
     def send(self, validated_data) -> list:
         if not self.integration.channel.category_tree:
             raise Exception("No category tree, no attributes :/")
-        integration_endpoint = ChannelIntegrationActionEndpoint(
-            channel_id=self.integration.channel_id)
+        channel_id = self.integration.channel_id
 
-        integration_actions = integration_endpoint.list(params={
-            "channel_id": self.integration.channel_id,
-            "content_type_name": ContentType.category_node.value,
-            "sort": "version_date",
-            "limit": 200  # if we want to process oldest five nodes at a time
-        })
-        return integration_actions
+        integration_actions = _list_all_pages(
+            ChannelIntegrationActionEndpoint(channel_id=channel_id),
+            {"channel_id": channel_id,
+             "content_type_name": ContentType.category_node.value,
+             "limit": _LEAF_CATEGORY_PAGE_SIZE})
+        leaf_ids = {node.pk for node in
+                    GetLeafCategoryNodeIds(integration=self.integration).send(None) or []}
+        configured_ids = {config.object_id for config in _list_all_pages(
+            ChannelAttributeSetConfigEndpoint(channel_id=channel_id),
+            {"content_type__model": ContentType.category_node.value,
+             "limit": _LEAF_CATEGORY_PAGE_SIZE})}
+
+        leaf_ias = [ia for ia in integration_actions
+                    if ia.remote_id and ia.object_id in leaf_ids]
+        leaf_ias.sort(key=lambda ia: (ia.object_id in configured_ids,
+                                      str(ia.version_date or "")))
+        return leaf_ias[:self.BATCH_SIZE]
 
 
 class CreateOrUpdateChannelAttributeSet(OmnitronCommandInterface):

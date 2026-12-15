@@ -7,6 +7,9 @@ from channel_app.omnitron.commands.batch_requests import GetBatchRequests, \
 from channel_app.omnitron.commands.error_reports import \
     CreateAddressErrorReports, \
     CreateErrorReports
+from channel_app.omnitron.commands.operational_events import \
+    CreateOperationalEvent, \
+    GetOperationalEvents
 from channel_app.omnitron.commands.integration_actions import \
     CreateIntegrationActions, \
     GetIntegrationActionsWithObjectId, GetIntegrationActionsWithRemoteId, \
@@ -52,6 +55,8 @@ from channel_app.omnitron.commands.products import (
     GetProductCategoryNodes, GetProductObjects, GetProductsFromBatchrequest,
     GetProductPricesWithOutCommit, GetProductStocksWithOutCommit,
     GetMappedProductsWithOutCommit,
+    GetInsertedProductsReadOnly, GetProductPricesReadOnly,
+    GetProductStocksReadOnly,
     GetProductCategoryNodesWithIntegrationAction)
 from channel_app.omnitron.commands.setup import (
     CreateOrUpdateCategoryTreeAndNodes, CreateOrUpdateCategoryAttributes,
@@ -61,7 +66,8 @@ from channel_app.omnitron.commands.setup import (
     GetOrCreateChannelAttributeValueConfig,
     AsyncCreateOrUpdateCategoryAttributes, GetOrCreateChannelAttributeSchema,
     UpdateChannelConfSchema, GetChannelAttributeSetConfigs,
-    GetChannelAttributeSets)
+    GetChannelAttributeSets, BulkCreateOrUpdateCategoryAttributes,
+    BulkCreateOrUpdateAttributes, GetLeafCategoryNodeIds)
 
 
 class OmnitronIntegration(BaseIntegration):
@@ -81,6 +87,9 @@ class OmnitronIntegration(BaseIntegration):
         "get_product_prices_without_commit": GetProductPricesWithOutCommit,
         "get_product_stocks": GetProductStocks,
         "get_product_stocks_without_commit": GetProductStocksWithOutCommit,
+        "get_inserted_products_read_only": GetInsertedProductsReadOnly,
+        "get_product_prices_read_only": GetProductPricesReadOnly,
+        "get_product_stocks_read_only": GetProductStocksReadOnly,
         "get_product_categories": GetProductCategoryNodes,
         "get_product_categories_with_integration_action": GetProductCategoryNodesWithIntegrationAction,
         "get_batch_requests": GetBatchRequests,
@@ -139,7 +148,12 @@ class OmnitronIntegration(BaseIntegration):
         "get_cancellation_requests": GetCancellationRequest,
         "get_cancellation_requests_update": GetCancellationRequestUpdates,
         "create_cancellation_requests": CreateCancellationRequest,
-        "update_order_items": UpdateOrderItems
+        "update_order_items": UpdateOrderItems,
+        "create_operational_event": CreateOperationalEvent,
+        "get_operational_events": GetOperationalEvents,
+        "bulk_create_or_update_category_attributes": BulkCreateOrUpdateCategoryAttributes,
+        "bulk_create_or_update_attributes": BulkCreateOrUpdateAttributes,
+        "get_leaf_category_node_ids": GetLeafCategoryNodeIds,
         # "fetch_cancellation_plan": FetchCancellationPlan
     }
 

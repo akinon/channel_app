@@ -7,11 +7,13 @@ from typing import List, Any
 from omnisdk.omnitron.models import BatchRequest
 from requests import HTTPError, Request, Response
 
-from channel_app.core.data import ErrorReportDto
+from channel_app.core.data import ErrorReportDto, OperationalEventDto
 from channel_app.core.integration import BaseIntegration
 from channel_app.omnitron.batch_request import ClientBatchRequest
 from channel_app.omnitron.constants import BatchRequestStatus, ContentType
-from channel_app.omnitron.exceptions import (AppException, CityException,
+from channel_app.omnitron.exceptions import (AppException,
+                                             IntegrationMappingException,
+                                             CityException,
                                              TownshipException,
                                              DistrictException)
 
@@ -107,8 +109,8 @@ class ChannelCommandInterface(CommandInterface):
             return
         name = self.__class__.__name__
         if isinstance(response, Response):
-            raw_request = f"{response.request.method}-" \
-            f"{response.request.url}-" \
+            raw_request = f"{response.request.method} - " \
+            f"{response.request.url} - " \
             f"{response.request.body}"
             raw_response = response.text
         else:
@@ -181,6 +183,10 @@ class OmnitronCommandInterface(CommandInterface):
         self.batch_request = batch_request
         self.integration = integration
         self.failed_object_list = []
+        # Adres/mapping komutları eşleşme bulamadığında `run()` exception'ı yutup
+        # boş liste döner; hangi alanın (ülke/il/ilçe/mahalle) hangi değerde
+        # eşleşmediğini çağıran görebilsin diye exception burada saklanır.
+        self.mapping_exception = None
         for key, value in kwargs.items():
             setattr(self, "param_{}".format(key), value)
 
@@ -221,13 +227,20 @@ class OmnitronCommandInterface(CommandInterface):
             logger.error(f"{raw_request}-/-{raw_response}")
         except (CityException, TownshipException, DistrictException) as e:
             is_ok = False
+            self.mapping_exception = e
             self.integration.do_action(
                 key='create_address_error_report',
                 objects=e.params)
             raw_response = str(e.params)
         except AppException as e:
             is_ok = False
+            # CountryException gibi diğer mapping exception'ları da (özel
+            # error-report davranışını değiştirmeden) yakala ki çağıran net
+            # sebebi kurabilsin.
+            if isinstance(e, IntegrationMappingException):
+                self.mapping_exception = e
             raw_response = str(e.params)
+            logger.error(f"{type(self).__name__} AppException: {raw_response}")
         except Exception as e:
             is_ok = False
             raw_response = f"{str(e)} - {traceback.format_exc()}"
@@ -237,6 +250,9 @@ class OmnitronCommandInterface(CommandInterface):
             logger.error(f"{raw_request}-/-{raw_response}")
         finally:
             if not is_ok:
+                # Hata detayını (Omnitron ham yanıtı) çağıran görebilsin diye
+                # komut üzerinde sakla; do_action_with_command ile okunur.
+                self.last_error_response = raw_response
                 self.send_error_report(raw_request, raw_response)
 
         is_check_and_update_batch_service = self.check_run(
@@ -250,6 +266,13 @@ class OmnitronCommandInterface(CommandInterface):
         if is_ok and not \
             (formatted_data or self.failed_object_list) and \
             self.is_batch_request:
+            # Async (`param_sync=False`) command'lar için batch durumu burada
+            # `done`'a çekilmemeli — Boyner/marketplace async queue'da işliyor,
+            # nihai sonuç `check_*_batch_requests` akışıyla sorgulandığında
+            # gelecek. Pipeline `to_sent_to_remote` çağrısını sonradan
+            # yapıyor; framework araya girip to_done ile ezmez.
+            if getattr(self, "param_sync", True) is False:
+                return False
             self.batch_service(self.integration.channel_id).to_done(
                 self.integration.batch_request)
             return False
@@ -275,6 +298,9 @@ class OmnitronCommandInterface(CommandInterface):
             )
             self.integration.do_action(key='create_error_report',
                                        objects=report)
+            self.integration.do_action(
+                key='create_operational_event',
+                objects=OperationalEventDto.from_error_report(report))
 
     def send_error_report(self, raw_request, raw_response):
         if not self.is_batch_request:
@@ -294,6 +320,9 @@ class OmnitronCommandInterface(CommandInterface):
         self.integration.do_action(
             key='create_error_report',
             objects=report)
+        self.integration.do_action(
+            key='create_operational_event',
+            objects=OperationalEventDto.from_error_report(report))
 
     @property
     def is_batch_request(self) -> bool:

@@ -32,6 +32,18 @@ class BaseIntegration(object):
         action_object = action_class(integration=self, **kwargs)
         return action_object.run()
 
+    def do_action_with_command(self, key: str, **kwargs):
+        """
+        Same as `do_action` but also returns the executed command instance so callers
+        can inspect its `failed_object_list` and other per-row diagnostics after run.
+
+        :return: Tuple of (command_result, command_instance)
+        """
+        action_class = self.get_action(key)
+        action_object = action_class(integration=self, **kwargs)
+        result = action_object.run()
+        return result, action_object
+
     def do_action_async_run(self, key: str, **kwargs) -> Any:
         """
         Runs the command given with the key asynchronously and supplies the additional parameters

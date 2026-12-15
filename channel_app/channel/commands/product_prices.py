@@ -7,6 +7,7 @@ from omnisdk.omnitron.models import ProductPrice, BatchRequest
 from channel_app.core.commands import ChannelCommandInterface
 from channel_app.core.data import BatchRequestResponseDto, ErrorReportDto
 from channel_app.omnitron.constants import ResponseStatus
+from channel_app.channel.commands.mock_utils import is_sync, sku_of, successful_rows
 
 
 class SendUpdatedPrices(ChannelCommandInterface):
@@ -23,7 +24,7 @@ class SendUpdatedPrices(ChannelCommandInterface):
         return data
 
     def send_request(self, transformed_data) -> object:
-        if not self.param_sync:
+        if not is_sync(self):
             response = self.__mocked_request(data=transformed_data)
         else:
             response = self.__mock_request_sync(data=transformed_data)
@@ -34,7 +35,7 @@ class SendUpdatedPrices(ChannelCommandInterface):
                            response) -> Tuple[List[BatchRequestResponseDto],
                                               ErrorReportDto, Any]:
         report = self.create_report(response)
-        if not self.param_sync:
+        if not is_sync(self):
             remote_batch_id = response.get("remote_batch_request_id")
             self.batch_request.remote_batch_id = remote_batch_id
             return "", report, data
@@ -52,15 +53,7 @@ class SendUpdatedPrices(ChannelCommandInterface):
             return response_data, report, data
 
     def __mock_request_sync(self, data):
-        result = []
-        for row in data:
-            obj = dict(
-                sku=row["sku"],
-                message=row["message"],
-                remote_id=row["remote_id"],
-                status=row["status"])
-            result.append(obj)
-        return result
+        return successful_rows(data, prefix=uuid.uuid4().hex[:8])
 
     def __mocked_request(self, data):
         """
@@ -132,7 +125,7 @@ class CheckPrices(ChannelCommandInterface):
         for index, item in enumerate(data):
             if random.random() < 0.8:
                 response_item = {
-                    'sku': item.sku,
+                    'sku': sku_of(item),
                     'message': "",
                     'remote_id': "{}_{}".format(prefix, index),
                     'status': ResponseStatus.success
@@ -141,7 +134,7 @@ class CheckPrices(ChannelCommandInterface):
                 response_item = {
                     "status": ResponseStatus.fail,
                     "remote_id": None,
-                    "sku": item.sku,
+                    "sku": sku_of(item),
                     "message": "exception message"
                 }
             response_data.append(response_item)

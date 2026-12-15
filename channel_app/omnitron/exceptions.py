@@ -37,3 +37,11 @@ class CargoCompanyException(AppException):
 
 class CustomerException(AppException):
     pass
+
+
+class OmnitronReadError(Exception):
+    """A read-only Omnitron query failed.
+
+    Read-only commands raise this instead of returning an empty list, so a
+    report never shows "no results" when Omnitron actually failed.
+    """
